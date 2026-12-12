@@ -1,13 +1,13 @@
 //! CSS `backdrop-filter` on the GPU painter (LLP 1053.000 D2).
 //!
 //! Vello draws a frame in one pass and cannot read what it has drawn, so a
-//! backdrop flushes: the scene so far is rendered and read back, the patch
-//! under the border box is filtered on the CPU with the CPU painter's own
-//! blur and saturation (`exact_svg_raster`), and the scene starts again
-//! from that frame as an image, with the open clip and opacity layers
-//! pushed again and the patch drawn inside the box. One extra render and
-//! readback per backdrop node per frame — declared in LLP 1053.000 §3, as is
-//! that an opacity group's content before the backdrop is composited early.
+//! backdrop flushes: the scene so far is rendered into a texture of its own,
+//! only the patch under the border box is read back and filtered on the CPU
+//! with the CPU painter's own blur and saturation (`exact_svg_raster`), and
+//! the scene starts again from that texture as an image, with the open clip
+//! and opacity layers pushed again and the patch drawn inside the box. One
+//! extra render per backdrop node per frame — declared in LLP 1053.000 §3, as
+//! is that an opacity group's content before the backdrop is composited early.
 
 use super::{shape, Gpu, Rect4};
 use crate::paint::Shape;
@@ -241,9 +241,14 @@ impl Gpu {
         for layer in self.layers.iter().rev() {
             layer.pop(&mut snapshot);
         }
-        let Ok(frame) = self.render_scene(&snapshot) else {
+        let (fw, fh) = self.frame_size();
+        let texture = self.frame_texture("exact backdrop", fw, fh);
+        if self
+            .render_into(&snapshot, &texture.create_view(&Default::default()))
+            .is_err()
+        {
             return;
-        };
+        }
         let a = self.affine(ts);
         let outline = shape(s);
         let b = a.transform_rect_bbox(Rect::new(
@@ -252,33 +257,49 @@ impl Gpu {
             (s.rect.0 + s.rect.2) as f64,
             (s.rect.1 + s.rect.3) as f64,
         ));
-        let (fw, fh) = (frame.width() as f64, frame.height() as f64);
         let (x0, y0) = (b.x0.floor().max(0.0), b.y0.floor().max(0.0));
-        let (x1, y1) = (b.x1.ceil().min(fw), b.y1.ceil().min(fh));
+        let (x1, y1) = (
+            b.x1.ceil().min(f64::from(fw)),
+            b.y1.ceil().min(f64::from(fh)),
+        );
+        let patch = if x0 < x1 && y0 < y1 {
+            let region = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+            self.read_back(&texture, region).ok()
+        } else {
+            None
+        };
         // The scene starts again from the frame so far, whatever the patch.
+        // The frame stays on the GPU: vello copies the texture into its image
+        // atlas when it next renders.
+        let frame = ImageData {
+            data: vello::peniko::Blob::new(Arc::new(&[])),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: fw,
+            height: fh,
+        };
+        self.renderer.lock().unwrap().override_image(
+            &frame,
+            Some(wgpu::TexelCopyTextureInfoBase {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            }),
+        );
         self.scene.reset();
-        let full = brush(Arc::new(frame.clone()));
-        self.scene.draw_image(&full, Affine::IDENTITY);
+        self.scene
+            .draw_image(&ImageBrush::new(frame.clone()), Affine::IDENTITY);
+        self.backdrops.push(frame);
         let open = std::mem::take(&mut self.layers);
         for layer in &open {
             self.push_layer(layer);
         }
         self.layers = open;
-        if !(x0 < x1 && y0 < y1) {
+        let Some(mut pixels) = patch else {
             return;
-        }
-        let (px, py, w, h) = (
-            x0 as usize,
-            y0 as usize,
-            (x1 - x0) as usize,
-            (y1 - y0) as usize,
-        );
-        let stride = frame.width() as usize * 4;
-        let mut pixels = Vec::with_capacity(w * h * 4);
-        for row in py..py + h {
-            let at = row * stride + px * 4;
-            pixels.extend_from_slice(&frame.data()[at..at + w * 4]);
-        }
+        };
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let k = a.determinant().abs().sqrt() as f32;
         for op in &filter.0 {
             match op {

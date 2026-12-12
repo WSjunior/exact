@@ -42,7 +42,6 @@ struct Target {
     buffer: wgpu::Buffer,
     width: u32,
     height: u32,
-    padded: u32,
 }
 
 /// The vello backend on one device.
@@ -69,6 +68,9 @@ pub struct Gpu {
     /// The clip and opacity layers open in the scene (a backdrop flush
     /// pushes them again, LLP 1053.000 D2).
     layers: Vec<backdrop::Layer>,
+    /// The frames so far that this frame's backdrops left on the GPU, drawn
+    /// as images until the next `begin` retires them.
+    backdrops: Vec<vello::peniko::ImageData>,
     rows: rows::Rows,
     /// The adapter's name.
     pub adapter: String,
@@ -265,6 +267,7 @@ impl Gpu {
             images: ImageCache::default(),
             canvas_brushes: Default::default(),
             layers: Vec::new(),
+            backdrops: Vec::new(),
             rows: rows::Rows::default(),
             adapter: info.name.clone(),
             api: format!("{:?}", info.backend),
@@ -279,61 +282,98 @@ impl Gpu {
         })
     }
 
+    /// The frame's size in device pixels.
+    fn frame_size(&self) -> (u32, u32) {
+        (
+            ((self.width * self.scale).round() as u32).max(1),
+            ((self.height * self.scale).round() as u32).max(1),
+        )
+    }
+
+    /// Render `scene` into `view`, a frame-sized texture's.
+    fn render_into(
+        &mut self,
+        scene: &vello::Scene,
+        view: &wgpu::TextureView,
+    ) -> Result<(), String> {
+        let (width, height) = self.frame_size();
+        let [r, g, b, a] = self.page.unwrap_or([255; 4]);
+        self.renderer
+            .lock()
+            .unwrap()
+            .render_to_texture(
+                &self.device,
+                &self.queue,
+                scene,
+                view,
+                &RenderParams {
+                    base_color: Color::from_rgba8(r, g, b, a),
+                    width,
+                    height,
+                    antialiasing_method: AaConfig::Area,
+                },
+            )
+            .map_err(|e| format!("vello render: {e}"))
+    }
+
     /// Render `scene` and read it back: the frame's pixels.
     fn render_scene(&mut self, scene: &vello::Scene) -> Result<Pixmap, String> {
-        let width = ((self.width * self.scale).round() as u32).max(1);
-        let height = ((self.height * self.scale).round() as u32).max(1);
+        let (width, height) = self.frame_size();
         let t0 = Instant::now();
+        let view = self.target(width, height).view.clone();
+        self.render_into(scene, &view)?;
+        let texture = self
+            .target
+            .as_ref()
+            .expect("rendered into it")
+            .texture
+            .clone();
+        let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let data = self.read_back(&texture, (0, 0, width, height))?;
+        self.last_ms = (encode_ms, t1.elapsed().as_secs_f64() * 1000.0);
+        IntSize::from_wh(width, height)
+            .and_then(|s| Pixmap::from_vec(data, s))
+            .ok_or_else(|| "readback: not a pixmap".to_string())
+    }
+
+    /// Read `w` × `h` pixels at (`x`, `y`) of `texture`, a frame-sized one,
+    /// back to the CPU, rows tightly packed.
+    fn read_back(
+        &mut self,
+        texture: &wgpu::Texture,
+        (x, y, w, h): (u32, u32, u32, u32),
+    ) -> Result<Vec<u8>, String> {
+        let (width, height) = self.frame_size();
         let (device, queue) = (self.device.clone(), self.queue.clone());
-        let [r, g, b, a] = self.page.unwrap_or([255; 4]);
-        let result = {
-            let target = self.target(width, height);
-            let view = target.view.clone();
-            self.renderer
-                .lock()
-                .unwrap()
-                .render_to_texture(
-                    &device,
-                    &queue,
-                    scene,
-                    &view,
-                    &RenderParams {
-                        base_color: Color::from_rgba8(r, g, b, a),
-                        width,
-                        height,
-                        antialiasing_method: AaConfig::Area,
-                    },
-                )
-                .map_err(|e| format!("vello render: {e}"))
-        };
-        result?;
-        let target = self.target.as_ref().expect("rendered into it");
+        let target = self.target(width, height);
+        // A row of the region is never wider than the frame's, so the frame's
+        // readback buffer holds any region.
+        let padded = (w * 4).div_ceil(256) * 256;
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
+                texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
                 buffer: &target.buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(target.padded),
+                    bytes_per_row: Some(padded),
                     rows_per_image: None,
                 },
             },
             wgpu::Extent3d {
-                width,
-                height,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
         queue.submit([encoder.finish()]);
-        let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let t1 = Instant::now();
-        let slice = target.buffer.slice(..);
+        let slice = target.buffer.slice(..u64::from(padded) * u64::from(h));
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -348,19 +388,15 @@ impl Gpu {
             .map_err(|_| "readback: no answer".to_string())?
             .map_err(|e| format!("readback: {e}"))?;
         let data = slice.get_mapped_range().map(|mapped| {
-            let mut bytes = Vec::with_capacity((width * height * 4) as usize);
-            for row in 0..height as usize {
-                let at = row * target.padded as usize;
-                bytes.extend_from_slice(&mapped[at..at + (width * 4) as usize]);
+            let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                let at = row * padded as usize;
+                bytes.extend_from_slice(&mapped[at..at + (w * 4) as usize]);
             }
             bytes
         });
         target.buffer.unmap();
-        let data = data.map_err(|e| format!("readback: {e}"))?;
-        self.last_ms = (encode_ms, t1.elapsed().as_secs_f64() * 1000.0);
-        IntSize::from_wh(width, height)
-            .and_then(|s| Pixmap::from_vec(data, s))
-            .ok_or_else(|| "readback: not a pixmap".to_string())
+        data.map_err(|e| format!("readback: {e}"))
     }
 
     fn affine(&self, ts: Transform) -> Affine {
@@ -379,28 +415,33 @@ impl Gpu {
             ])
     }
 
+    /// A texture vello can render a frame into and copy out of.
+    fn frame_texture(&self, label: &str, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
     fn target(&mut self, width: u32, height: u32) -> &Target {
         let stale = self
             .target
             .as_ref()
             .is_none_or(|t| t.width != width || t.height != height);
         if stale {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("exact frame"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            let texture = self.frame_texture("exact frame", width, height);
             let view = texture.create_view(&Default::default());
             let padded = (width * 4).div_ceil(256) * 256;
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -415,7 +456,6 @@ impl Gpu {
                 buffer,
                 width,
                 height,
-                padded,
             });
         }
         self.target.as_ref().expect("just made")
@@ -495,12 +535,17 @@ impl Backend for Gpu {
         if self.presents() {
             let retired = &mut self.retired;
             self.images.begin(|image| retired.push(image));
+            retired.append(&mut self.backdrops);
             self.image_refused = false;
             return;
         }
         let renderer = self.renderer.clone();
         self.images
             .begin(|image| renderer.lock().unwrap().unregister_texture(image));
+        let mut renderer = renderer.lock().unwrap();
+        for image in self.backdrops.drain(..) {
+            renderer.unregister_texture(image);
+        }
         self.image_refused = false;
     }
 
