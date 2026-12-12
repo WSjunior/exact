@@ -1,6 +1,6 @@
 // The jobs of the `affected` workflow: one per command `scripts/affected.mjs` prints for the checked-out branch, each
 // with the steps the async lane (`scripts/async.mjs`) runs before it and the variables it runs it with. Run from the
-// root of the branch's checkout: `bun <this file>`; it prints the jobs as JSON.
+// root of the branch's checkout: `bun <this file> [<id>…]`; it prints the jobs as JSON, only those named when given.
 import { basename, resolve } from 'node:path';
 
 const root = process.cwd();
@@ -35,4 +35,5 @@ const jobs = commands(selected).map((cmd, i) => {
   const run = env.length ? ['env', ...env, ...cmd] : cmd;
   return { id: String(i + 1).padStart(3, '0'), os, name: cmd.join(' ').slice(0, 100), steps: JSON.stringify([...before, run]) };
 });
-console.log(JSON.stringify(jobs));
+const only = process.argv.slice(2).join(' ').split(/[\s,]+/).filter(Boolean);
+console.log(JSON.stringify(only.length ? jobs.filter(j => only.includes(j.id)) : jobs));

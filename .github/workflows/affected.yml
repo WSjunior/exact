@@ -1,6 +1,7 @@
 # Runs, on hosted runners, every suite `scripts/affected.mjs` selects for a branch, one job per command it prints,
 # before a pull request from that branch opens. This workflow lives only on the fork's `ci/affected` branch: push
-# there (changing TARGET to the branch under test) to run it.
+# there (changing TARGET to the branch under test) to run it. With AT set to `base`, the jobs listed in ONLY run the
+# branch's commands on its merge base with expo/exact's main instead, to show whether a failure predates the branch.
 name: affected
 
 on:
@@ -9,6 +10,8 @@ on:
 
 env:
   TARGET: painted/gpu-backdrop-readback
+  AT: head
+  ONLY: ""
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -48,8 +51,9 @@ jobs:
         run: |
           bun scripts/affected.mjs --json > "$RUNNER_TEMP/affected.json"
           bun scripts/affected.mjs
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "suites=$(bun "$RUNNER_TEMP/affected-plan.mjs")" >> "$GITHUB_OUTPUT"
+          if [ "$AT" = base ]; then sha=$(git merge-base HEAD origin/main); else sha=$(git rev-parse HEAD); fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "suites=$(bun "$RUNNER_TEMP/affected-plan.mjs" $ONLY)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
