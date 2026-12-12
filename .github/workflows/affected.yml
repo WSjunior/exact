@@ -20,6 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: ci
+          sparse-checkout: .github
+
+      - name: Keep the planner outside the branch's checkout
+        run: cp ci/.github/affected-plan.mjs "$RUNNER_TEMP/"
+
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ env.TARGET }}
           fetch-depth: 0
 
@@ -38,30 +46,15 @@ jobs:
       - name: Select
         id: plan
         run: |
-          bun scripts/affected.mjs --json > affected.json
+          bun scripts/affected.mjs --json > "$RUNNER_TEMP/affected.json"
           bun scripts/affected.mjs
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          bun -e '
-            import { readFileSync, appendFileSync } from "node:fs";
-            const { commands } = JSON.parse(readFileSync("affected.json", "utf8"));
-            const hosts = { web: "linux", linux: "linux", macos: "macos", ios: "macos", android: "android", windows: "windows" };
-            const os = c => {
-              if (c[1] === "scripts/agent.mjs") return hosts[c[2]];
-              return /host\/apple\/build\.mjs|smoke-touch\.mjs|bench\/scroll-render|apple-ios/.test(c.join(" ")) ? "macos" : "linux";
-            };
-            const suites = commands.map((cmd, i) => ({
-              id: String(i + 1).padStart(3, "0"),
-              os: os(cmd),
-              cmd: JSON.stringify(cmd),
-              name: cmd.join(" ").slice(0, 100),
-            }));
-            appendFileSync(process.env.GITHUB_OUTPUT, `suites=${JSON.stringify(suites)}\n`);
-          '
+          echo "suites=$(bun "$RUNNER_TEMP/affected-plan.mjs")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: affected
-          path: affected.json
+          path: ${{ runner.temp }}/affected.json
 
   suite:
     needs: plan
@@ -73,7 +66,7 @@ jobs:
       matrix:
         suite: ${{ fromJSON(needs.plan.outputs.suites) }}
     env:
-      CMD: ${{ matrix.suite.cmd }}
+      STEPS: ${{ matrix.suite.steps }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +79,9 @@ jobs:
           for v in ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME ANDROID_NDK_LATEST_HOME ANDROID_NDK_ROOT; do
             echo "$v=" >> "$GITHUB_ENV"
           done
+          sudo swapoff -a && sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile && sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile
 
       - name: System packages
         if: matrix.suite.os == 'linux' || matrix.suite.os == 'android'
@@ -97,8 +93,6 @@ jobs:
           {
             echo "CARGO_PROFILE_DEV_DEBUG=0"
             echo "CARGO_PROFILE_DEV_CODEGEN_UNITS=4"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld"
           } >> "$GITHUB_ENV"
 
       - name: Xcode 27.1
@@ -157,10 +151,14 @@ jobs:
         if: matrix.suite.os != 'android'
         shell: bash
         run: |
-          echo "\$ $(bun -e 'console.log(JSON.parse(process.env.CMD).join(" "))')"
-          # Cargo's own test command builds one large crate at a time on the 16 GB runner.
-          if [[ "$CMD" == '["cargo"'* ]]; then export CARGO_BUILD_JOBS=1; fi
-          bun -e 'const c = JSON.parse(process.env.CMD); process.exit(Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }).exitCode ?? 1)'
+          bun -e '
+            for (const c of JSON.parse(process.env.STEPS)) {
+              console.log(`$ ${c.join(" ")}`);
+              // A Cargo test build compiles the largest crates two at a time on the 16 GB runner (with swap).
+              const env = c.includes("cargo") && c.includes("test") ? { ...process.env, CARGO_BUILD_JOBS: "2" } : process.env;
+              const { exitCode } = Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"], env });
+              if (exitCode !== 0) process.exit(exitCode ?? 1);
+            }'
 
       - name: Run on an emulator
         if: matrix.suite.os == 'android'
@@ -171,7 +169,7 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
-            bun -e 'const c = JSON.parse(process.env.CMD); process.exit(Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }).exitCode ?? 1)'
+            bun -e 'for (const c of JSON.parse(process.env.STEPS)) { console.log(`$ ${c.join(" ")}`); const { exitCode } = Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }); if (exitCode !== 0) process.exit(exitCode ?? 1); }'
 
       - name: Evidence
         if: always()
@@ -183,6 +181,6 @@ jobs:
             echo "Commit \`${{ needs.plan.outputs.sha }}\`"
             echo
             echo '```'
-            bun -e 'console.log(JSON.parse(process.env.CMD).join(" "))'
+            bun -e 'for (const c of JSON.parse(process.env.STEPS)) console.log(c.join(" "))'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
