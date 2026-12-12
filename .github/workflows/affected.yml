@@ -1,0 +1,188 @@
+# Runs, on hosted runners, every suite `scripts/affected.mjs` selects for a branch, one job per command it prints,
+# before a pull request from that branch opens. This workflow lives only on the fork's `ci/affected` branch: push
+# there (changing TARGET to the branch under test) to run it.
+name: affected
+
+on:
+  push:
+    branches: [ci/affected]
+
+env:
+  TARGET: painted/gpu-backdrop-readback
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 0
+
+      - name: Compare with expo/exact's main, as affected.mjs does
+        run: |
+          git remote set-url origin https://github.com/expo/exact.git
+          git fetch --no-tags origin main
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Bun dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Select
+        id: plan
+        run: |
+          bun scripts/affected.mjs --json > affected.json
+          bun scripts/affected.mjs
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          bun -e '
+            import { readFileSync, appendFileSync } from "node:fs";
+            const { commands } = JSON.parse(readFileSync("affected.json", "utf8"));
+            const hosts = { web: "linux", linux: "linux", macos: "macos", ios: "macos", android: "android", windows: "windows" };
+            const os = c => {
+              if (c[1] === "scripts/agent.mjs") return hosts[c[2]];
+              return /host\/apple\/build\.mjs|smoke-touch\.mjs|bench\/scroll-render|apple-ios/.test(c.join(" ")) ? "macos" : "linux";
+            };
+            const suites = commands.map((cmd, i) => ({
+              id: String(i + 1).padStart(3, "0"),
+              os: os(cmd),
+              cmd: JSON.stringify(cmd),
+              name: cmd.join(" ").slice(0, 100),
+            }));
+            appendFileSync(process.env.GITHUB_OUTPUT, `suites=${JSON.stringify(suites)}\n`);
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: affected
+          path: affected.json
+
+  suite:
+    needs: plan
+    name: ${{ matrix.suite.id }} ${{ matrix.suite.os }} ${{ matrix.suite.name }}
+    runs-on: ${{ fromJSON('{"linux":"ubuntu-24.04","android":"ubuntu-24.04","macos":"xcode-27","windows":"windows-2025"}')[matrix.suite.os] }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
+    env:
+      CMD: ${{ matrix.suite.cmd }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Free disk space
+        if: matrix.suite.os == 'linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          for v in ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME ANDROID_NDK_LATEST_HOME ANDROID_NDK_ROOT; do
+            echo "$v=" >> "$GITHUB_ENV"
+          done
+
+      - name: System packages
+        if: matrix.suite.os == 'linux' || matrix.suite.os == 'android'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config clang lld libudev-dev libinput-dev libdrm-dev \
+            libgbm-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev
+          {
+            echo "CARGO_PROFILE_DEV_DEBUG=0"
+            echo "CARGO_PROFILE_DEV_CODEGEN_UNITS=4"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld"
+          } >> "$GITHUB_ENV"
+
+      - name: Xcode 27.1
+        if: matrix.suite.os == 'macos'
+        run: sudo xcode-select -s /Applications/Xcode_27.1.app
+
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: affected-${{ matrix.suite.os }}
+          cache-on-failure: true
+
+      - name: Bun dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Hermes bundle
+        shell: bash
+        run: |
+          case "${{ matrix.suite.os }}" in
+            linux) targets=(x86_64-unknown-linux-gnu) ;;
+            android) targets=(x86_64-unknown-linux-gnu aarch64-linux-android) ;;
+            macos) targets=(aarch64-apple-darwin) ;;
+            windows) targets=(x86_64-pc-windows-msvc) ;;
+          esac
+          for t in "${targets[@]}"; do
+            cargo run --manifest-path vendor/ibex/crates/hermes-lean-sys-installer/Cargo.toml -- --target "$t"
+          done
+
+      - uses: browser-actions/setup-chrome@v1
+        if: matrix.suite.os == 'linux' || matrix.suite.os == 'macos'
+        id: chrome
+
+      - name: SDK
+        if: matrix.suite.os == 'linux' || matrix.suite.os == 'macos'
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          bun scripts/exact.mjs setup
+          echo "CHROME=$CHROME" >> "$GITHUB_ENV"
+
+      - name: Android SDK and emulator
+        if: matrix.suite.os == 'android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" > /dev/null
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Run
+        if: matrix.suite.os != 'android'
+        shell: bash
+        run: |
+          echo "\$ $(bun -e 'console.log(JSON.parse(process.env.CMD).join(" "))')"
+          # Cargo's own test command builds one large crate at a time on the 16 GB runner.
+          if [[ "$CMD" == '["cargo"'* ]]; then export CARGO_BUILD_JOBS=1; fi
+          bun -e 'const c = JSON.parse(process.env.CMD); process.exit(Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }).exitCode ?? 1)'
+
+      - name: Run on an emulator
+        if: matrix.suite.os == 'android'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: |
+            bun -e 'const c = JSON.parse(process.env.CMD); process.exit(Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }).exitCode ?? 1)'
+
+      - name: Evidence
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.suite.id }} (${{ matrix.suite.os }}): ${{ job.status }}"
+            echo
+            echo "Commit \`${{ needs.plan.outputs.sha }}\`"
+            echo
+            echo '```'
+            bun -e 'console.log(JSON.parse(process.env.CMD).join(" "))'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
