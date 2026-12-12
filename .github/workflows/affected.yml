@@ -114,6 +114,12 @@ jobs:
       - name: Bun dependencies
         run: bun install --frozen-lockfile
 
+      # Builds and drives resolve offline (`--offline`), as on a machine that ran Exact's setup: every target's crates.
+      - name: Cargo dependencies
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path game/Cargo.toml
+
       - name: Hermes bundle
         shell: bash
         run: |
