@@ -11,7 +11,7 @@ on:
 env:
   TARGET: painted/gpu-backdrop-readback
   AT: head
-  ONLY: ""
+  ONLY: "001 003 013 015 028 037 050 052 060 095 096 097 098 100"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -94,14 +94,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config clang lld libudev-dev libinput-dev libdrm-dev \
             libgbm-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev
+          # The icon generator a web dist build runs (gen.py) pins Pillow.
+          python3 -m pip install --user --break-system-packages Pillow==11.3.0
           {
             echo "CARGO_PROFILE_DEV_DEBUG=0"
             echo "CARGO_PROFILE_DEV_CODEGEN_UNITS=4"
           } >> "$GITHUB_ENV"
 
+      # A runner has no signing team, which an app's Mac extensions need: host/apple/build.mjs builds without them.
       - name: Xcode 27.1
         if: matrix.suite.os == 'macos'
-        run: sudo xcode-select -s /Applications/Xcode_27.1.app
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.1.app
+          echo "EXACT_IDENTITY=-" >> "$GITHUB_ENV"
 
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -149,6 +154,12 @@ jobs:
           bun scripts/exact.mjs setup
           echo "CHROME=$CHROME" >> "$GITHUB_ENV"
 
+      # Drives that launch Playwright's own headless Chromium (the bell seams, the notifications web drive) need it
+      # installed at the version the checkout pins.
+      - name: Playwright Chromium
+        if: matrix.suite.os == 'linux'
+        run: bunx playwright install --with-deps chromium
+
       - name: Android SDK and emulator
         if: matrix.suite.os == 'android'
         run: |
@@ -162,7 +173,8 @@ jobs:
         shell: bash
         run: |
           bun -e '
-            for (const c of JSON.parse(process.env.STEPS)) {
+            const work = require("node:path").dirname(process.cwd());
+            for (const c of JSON.parse(process.env.STEPS.replaceAll("@WORK@", JSON.stringify(work).slice(1, -1)))) {
               console.log(`$ ${c.join(" ")}`);
               // A Cargo test build compiles the largest crates two at a time on the 16 GB runner (with swap).
               const env = c.includes("cargo") && c.includes("test") ? { ...process.env, CARGO_BUILD_JOBS: "2" } : process.env;
@@ -179,7 +191,7 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
-            bun -e 'for (const c of JSON.parse(process.env.STEPS)) { console.log(`$ ${c.join(" ")}`); const { exitCode } = Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }); if (exitCode !== 0) process.exit(exitCode ?? 1); }'
+            bun -e 'const work = require("node:path").dirname(process.cwd()); for (const c of JSON.parse(process.env.STEPS.replaceAll("@WORK@", JSON.stringify(work).slice(1, -1)))) { console.log(`$ ${c.join(" ")}`); const { exitCode } = Bun.spawnSync(c, { stdio: ["inherit", "inherit", "inherit"] }); if (exitCode !== 0) process.exit(exitCode ?? 1); }'
 
       - name: Evidence
         if: always()
@@ -191,6 +203,6 @@ jobs:
             echo "Commit \`${{ needs.plan.outputs.sha }}\`"
             echo
             echo '```'
-            bun -e 'for (const c of JSON.parse(process.env.STEPS)) console.log(c.join(" "))'
+            bun -e 'for (const c of JSON.parse(process.env.STEPS.replaceAll("@WORK@", ".."))) console.log(c.join(" "))'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
