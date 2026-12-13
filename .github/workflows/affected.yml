@@ -10,8 +10,8 @@ on:
 
 env:
   TARGET: painted/gpu-backdrop-readback
-  AT: head
-  ONLY: "001 003 013 015 028 037 050 052 060 095 096 097 098 100"
+  AT: base
+  ONLY: "006 007 008 010 011 020 021 022 027 044 053 056 070 080 085 086"
   CARGO_TERM_COLOR: always
 
 jobs:
