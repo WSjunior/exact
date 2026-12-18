@@ -1,14 +1,12 @@
-//! The GPU backend: vello over wgpu — the main painter. The walk's shapes,
-//! images, and glyph runs are encoded into a vello scene, rendered into an
-//! `Rgba8Unorm` texture, and read back into the frame the presenter and the
-//! display already consume. The device is created at boot; vello's
-//! pipelines are compiled then, behind a wgpu pipeline cache persisted to
-//! disk where the driver supports one (Vulkan), so only the first launch on
-//! a machine pays for the shaders.
+//! The GPU painter encodes shapes, images and glyph runs in a Vello scene.
+//! Desktop hosts read the final frame from an `Rgba8Unorm` texture. Android
+//! can present the scene directly. Both paths read back just the visible
+//! patch for each backdrop filter.
 //!
-//! @ref LLP 1015 §2 (r2: the GPU painter); LLP 1009 D1 (wgpu is the one
-//! GPU API on every host) and D5 (shaders — here on the boot path, the
-//! trade Charlie took 2026-08-29)
+//! The painter creates the device and compiles pipelines at boot. Drivers
+//! with a persistent pipeline cache can reuse those shaders on later launches.
+//!
+//! @ref LLP 1015 §2 and §7, LLP 1009 D1 and D5
 
 #![allow(unsafe_code)]
 
@@ -135,8 +133,7 @@ fn requested_limits(available: wgpu::Limits) -> Result<wgpu::Limits, String> {
     error.map_or(Ok(limits), Err)
 }
 
-/// Where the pipeline cache for an adapter lives: `EXACT_CACHE`, else
-/// `$XDG_CACHE_HOME/exact`, else `~/.cache/exact`.
+/// Use the configured cache directory or the user's default cache.
 fn cache_path(key: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("EXACT_CACHE")
         .map(PathBuf::from)
