@@ -298,8 +298,7 @@ impl Gpu {
     /// Present the scene painted this frame: handed to the present thread
     /// (after the previous frame's render), or rendered and blitted here.
     pub(super) fn present_frame(&mut self) -> Result<Pixmap, String> {
-        let width = ((self.width * self.scale).round() as u32).max(1);
-        let height = ((self.height * self.scale).round() as u32).max(1);
+        let (width, height) = self.frame_size();
         let placeholder = || Pixmap::new(1, 1).ok_or_else(|| "placeholder".to_string());
         let p = self.present.as_mut().expect("presents");
         if let Some(worker) = p.worker.as_mut() {
@@ -342,7 +341,7 @@ impl Gpu {
 
     fn render_blit(&mut self, scene: &vello::Scene, size: (u32, u32)) -> Result<(), String> {
         let (device, queue) = (self.device.clone(), self.queue.clone());
-        let view = self.target(size.0, size.1).view.clone();
+        let view = self.target(size.0, size.1);
         self.renderer
             .lock()
             .unwrap()
